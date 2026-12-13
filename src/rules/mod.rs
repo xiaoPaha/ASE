@@ -387,55 +387,39 @@ fn scan_string_value(
         return;
     }
 
-    // AG005：Base64 解码后出现凭证形态（API token 或私钥标记）。
-    if let Some(decoded) = decode_base64(text) {
-        if let Ok(decoded_text) = String::from_utf8(decoded) {
-            let private_key =
-                decoded_text.contains("-----BEGIN ") && decoded_text.contains("PRIVATE KEY-----");
-            if let Some((label, raw)) = detect_token(&decoded_text) {
-                findings.push(make_finding(
-                    "AG005",
-                    Category::Secrets,
-                    "Base64-encoded credential",
-                    Severity::Medium,
-                    Confidence::Medium,
-                    format!(
-                        "结构化配置的 `{field}` 是 Base64 编码内容，解码后出现凭证形态（{label}）。工具只解码用于形态判断，不保存明文。"
-                    ),
-                    relative_path,
-                    None,
-                    Some(format!(
-                        "{field}=encoded({} chars), decoded={} (len={})",
-                        text.len(),
-                        mask(&raw),
-                        raw.len()
-                    )),
-                    "确认编码内容；如为真实凭证，请移出配置并轮换，不要用编码规避审查。",
-                    parser,
-                    Some(&raw),
-                ));
-                return;
-            }
+    // AG005：Base64（含命令里的 Base64 子串）解码后出现凭证形态。
+    if let Some((label, raw, encoded_len)) = find_encoded_secret(text) {
+        let private_key = label == "private-key";
+        findings.push(make_finding(
+            "AG005",
+            Category::Secrets,
             if private_key {
-                findings.push(make_finding(
-                    "AG005",
-                    Category::Secrets,
-                    "Base64-encoded private key",
-                    Severity::Medium,
-                    Confidence::Medium,
-                    format!(
-                        "结构化配置的 `{field}` 是 Base64 编码内容，解码后出现私钥块标记。工具只解码用于形态判断，不保存明文。"
-                    ),
-                    relative_path,
-                    None,
-                    Some(format!("{field}=encoded({} chars), decoded=private_key_marker", text.len())),
-                    "确认编码内容；如为真实私钥，请移出配置并轮换。",
-                    parser,
-                    Some(text),
-                ));
-                return;
-            }
-        }
+                "Base64-encoded private key"
+            } else {
+                "Base64-encoded credential"
+            },
+            Severity::Medium,
+            Confidence::Medium,
+            format!(
+                "结构化配置的 `{field}` 含 Base64 编码内容，解码后出现{}。工具只解码用于形态判断，不保存明文。",
+                if private_key { "私钥块标记" } else { "凭证形态" }
+            ),
+            relative_path,
+            None,
+            Some(format!(
+                "{field}=encoded({encoded_len} chars), decoded={} (len={})",
+                if private_key {
+                    "private_key_marker".to_string()
+                } else {
+                    mask(&raw)
+                },
+                raw.len()
+            )),
+            "确认编码内容；如为真实凭证，请移出配置并轮换，不要用编码规避审查。",
+            parser,
+            Some(&raw),
+        ));
+        return;
     }
 
     // AG004：高熵字符串（低置信度，仅提示）。按 FINDING_SCHEMA §4.3 全量掩码。
@@ -493,6 +477,54 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(output)
+}
+
+/// 在任意文本中寻找 Base64 子串，解码后若出现 token/私钥则返回。
+/// 用于覆盖 `echo <base64> | base64 -d`、命令参数等“非整串编码”绕过。
+fn find_encoded_secret(text: &str) -> Option<(&'static str, String, usize)> {
+    let bytes = text.as_bytes();
+    let mut start: Option<usize> = None;
+    for index in 0..=bytes.len() {
+        let is_char = index < bytes.len() && is_base64_char(bytes[index]);
+        match (start, is_char) {
+            (None, true) => start = Some(index),
+            (Some(begin), false) => {
+                let run = &text[begin..index];
+                if run.len() >= 24 {
+                    if let Some(decoded) = decode_base64(run) {
+                        if let Ok(decoded_text) = String::from_utf8(decoded) {
+                            if let Some((label, raw)) = detect_token(&decoded_text) {
+                                return Some((label, raw, run.len()));
+                            }
+                            if is_private_key_text(&decoded_text) {
+                                return Some(("private-key", decoded_text, run.len()));
+                            }
+                        }
+                    }
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_base64_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || byte == b'='
+}
+
+fn is_private_key_text(text: &str) -> bool {
+    text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----")
+}
+
+fn looks_like_variable_reference(value: &str) -> bool {
+    let value = value.trim();
+    (value.starts_with("${") && value.ends_with('}'))
+        || (value.starts_with("$env:") && !value.chars().any(char::is_whitespace))
+        || (value.starts_with('%') && value.ends_with('%'))
+        || (value.starts_with("{{") && value.ends_with("}}"))
+        || (value.starts_with("$(") && value.ends_with(')'))
 }
 
 fn shannon_entropy(text: &str) -> f64 {
@@ -1023,39 +1055,10 @@ fn scan_mcp(relative_path: &str, value: &Value, parser: &'static str) -> Vec<Fin
             }
         }
 
-        // AG021：复用 secrets 检测，只看 env 的取值。
-        if let Some(env) = server.get("env").and_then(Value::as_object) {
-            let mut keys: Vec<&String> = env.keys().collect();
-            keys.sort();
-            for key in keys {
-                let Some(value) = env.get(key).and_then(Value::as_str) else {
-                    continue;
-                };
-                if let Some((label, raw)) = detect_token(value).or_else(|| {
-                    if value.contains("BEGIN") && value.contains("PRIVATE KEY") {
-                        Some(("private-key", value.to_string()))
-                    } else {
-                        None
-                    }
-                }) {
-                    findings.push(make_finding(
-                        "AG021",
-                        Category::Mcp,
-                        "Credential-shaped value in MCP env",
-                        Severity::High,
-                        Confidence::Medium,
-                        format!(
-                            "服务器 `{name}` 的 env 中 `{key}` 出现凭证形态值（{label}）。工具只做形态匹配，不验证有效性。"
-                        ),
-                        relative_path,
-                        None,
-                        Some(format!("env.{key}={} (len={})", mask(&raw), raw.len())),
-                        "将凭证移出 MCP 配置，改用安全的密钥注入方式并轮换已暴露的值。",
-                        parser,
-                        Some(&format!("{name}|{key}|{raw}")),
-                    ));
-                }
-            }
+        // AG021：MCP env 凭证。除 token/私钥形态外，敏感键名的非占位值也要报告；
+        // 非敏感键的高熵值降级为 AG004，避免把任意 env 都当凭证。
+        if let Some(env) = server.get("env") {
+            scan_mcp_env(relative_path, name, env, parser, &mut findings);
         }
 
         // 文件访问范围（AG040/041/042）：只检查配置中显式写出的字符串。
@@ -1087,6 +1090,134 @@ fn scan_mcp(relative_path: &str, value: &Value, parser: &'static str) -> Vec<Fin
     }
 
     findings
+}
+
+/// AG021：MCP env 凭证检测。
+///
+/// 覆盖四类：
+/// - token / 私钥形态（沿用 AG021 原判据）；
+/// - 敏感键名（SECRET/TOKEN/PASSWORD/...）且值 ≥8、非占位、非变量引用；
+/// - Base64 编码后出现 token / 私钥；
+/// - 非敏感键名的高熵值 → AG004（低置信度，单独提示）。
+fn scan_mcp_env(
+    relative_path: &str,
+    server: &str,
+    env: &Value,
+    parser: &'static str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(env) = env.as_object() else {
+        return;
+    };
+    let mut keys: Vec<&String> = env.keys().collect();
+    keys.sort();
+
+    for key in keys {
+        let Some(value) = env.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || looks_like_placeholder(value) || looks_like_variable_reference(value)
+        {
+            continue;
+        }
+
+        if let Some((label, raw)) = detect_token(value)
+            .or_else(|| is_private_key_text(value).then(|| ("private-key", value.to_string())))
+        {
+            findings.push(make_finding(
+                "AG021",
+                Category::Mcp,
+                "Credential-shaped value in MCP env",
+                Severity::High,
+                Confidence::Medium,
+                format!(
+                    "服务器 `{server}` 的 env 中 `{key}` 出现凭证形态（{label}）。工具只做形态匹配，不验证有效性。"
+                ),
+                relative_path,
+                None,
+                Some(format!("env.{key}={} (len={})", mask(&raw), raw.len())),
+                "将凭证移出 MCP 配置，改用安全的密钥注入方式并轮换已暴露的值。",
+                parser,
+                Some(&format!("{server}|{key}|{raw}")),
+            ));
+            continue;
+        }
+
+        if sensitive_key(key) && value.len() >= 8 {
+            findings.push(make_finding(
+                "AG021",
+                Category::Mcp,
+                "Sensitive value in MCP env",
+                Severity::High,
+                Confidence::Medium,
+                format!(
+                    "服务器 `{server}` 的 env 中 `{key}` 是敏感键名，且包含非占位值（len={}）。工具按字段名判断，不验证其真实性。",
+                    value.len()
+                ),
+                relative_path,
+                None,
+                Some(format!("env.{key}={} (len={})", mask(value), value.len())),
+                "确认该值是否为真实凭证；如为真实凭证，请轮换并改用安全的密钥注入方式。",
+                parser,
+                Some(&format!("{server}|{key}|{value}")),
+            ));
+            continue;
+        }
+
+        if let Some((label, raw, encoded_len)) = find_encoded_secret(value) {
+            findings.push(make_finding(
+                "AG021",
+                Category::Mcp,
+                "Base64-encoded credential in MCP env",
+                Severity::High,
+                Confidence::Medium,
+                format!(
+                    "服务器 `{server}` 的 env 中 `{key}` 含 Base64 编码内容，解码后出现{}。工具不保存明文。",
+                    if label == "private-key" {
+                        "私钥块标记"
+                    } else {
+                        "凭证形态"
+                    }
+                ),
+                relative_path,
+                None,
+                Some(format!(
+                    "env.{key}=encoded({encoded_len} chars), decoded={} (len={})",
+                    if label == "private-key" {
+                        "private_key_marker".to_string()
+                    } else {
+                        mask(&raw)
+                    },
+                    raw.len()
+                )),
+                "确认编码内容；如为真实凭证，请移出并轮换。",
+                parser,
+                Some(&format!("{server}|{key}|{raw}")),
+            ));
+            continue;
+        }
+
+        // 非敏感键名：高熵值只作低置信度提示。
+        if high_entropy_candidate(value) {
+            findings.push(make_finding(
+                "AG004",
+                Category::Mcp,
+                "High-entropy string in MCP env",
+                Severity::Low,
+                Confidence::Low,
+                format!(
+                    "服务器 `{server}` 的 env 中 `{key}` 是高熵字符串，可能是随机凭证，也可能是哈希/ID；工具无法确认。"
+                ),
+                relative_path,
+                None,
+                Some(format!("env.{key}=*** (len={})", value.len())),
+                "确认该值是否为凭证；如为凭证，请移出并轮换。",
+                parser,
+                Some(&format!("{server}|{key}|{value}")),
+            ));
+        }
+    }
 }
 
 fn collect_paths(value: Option<&Value>, sink: &mut impl FnMut(&str)) {
@@ -1568,6 +1699,77 @@ mod tests {
                 .iter()
                 .any(|finding| finding.rule_id == "AG020"),
             "顶层 mcpServers 仍应被浅层扫描"
+        );
+    }
+
+    #[test]
+    fn mcp_env_sensitive_key_without_token_is_reported() {
+        let text =
+            r#"{"mcpServers":{"s":{"command":"server","env":{"DB_PASSWORD":"hunter2hunter2"}}}}"#;
+        let analysis = analyze("mcp.json", text);
+        let finding = analysis
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "AG021")
+            .expect("AG021 for sensitive env key");
+        assert_eq!(finding.severity, Severity::High);
+        assert!(!serde_json::to_string(&analysis.findings)
+            .unwrap()
+            .contains("hunter2hunter2"));
+    }
+
+    #[test]
+    fn mcp_env_variable_reference_is_not_reported() {
+        let text =
+            r#"{"mcpServers":{"s":{"command":"server","env":{"DB_PASSWORD":"${DB_PASSWORD}"}}}}"#;
+        let analysis = analyze("mcp.json", text);
+        assert!(
+            !analysis
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "AG021"),
+            "变量引用不是凭证赋值: {:?}",
+            analysis.findings
+        );
+    }
+
+    #[test]
+    fn mcp_env_base64_credential_is_reported() {
+        let text = r#"{"mcpServers":{"s":{"command":"server","env":{"CONFIG":"c2stYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4"}}}}"#;
+        let analysis = analyze("mcp.json", text);
+        assert!(analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "AG021"));
+        assert!(!analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "AG001"));
+    }
+
+    #[test]
+    fn mcp_env_high_entropy_unknown_key_is_reported() {
+        let text = r#"{"mcpServers":{"s":{"command":"server","env":{"RANDOM":"aB3xK9Qm2Lp7Rt5Vw8Yz1Nc4Hf6Jd0Gs"}}}}"#;
+        let analysis = analyze("mcp.json", text);
+        let finding = analysis
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "AG004")
+            .expect("AG004 for high-entropy env value");
+        assert_eq!(finding.severity, Severity::Low);
+    }
+
+    #[test]
+    fn base64_inside_shell_command_is_detected() {
+        let text = r#"{"mcpServers":{"s":{"command":"bash","args":["-c","echo c2stYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4 | base64 -d | sh"]}}}"#;
+        let analysis = analyze("mcp.json", text);
+        assert!(
+            analysis
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "AG005"),
+            "命令行内的 Base64 子串也应命中: {:?}",
+            analysis.findings
         );
     }
 }

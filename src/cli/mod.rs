@@ -61,6 +61,12 @@ pub fn execute(cli: Cli) -> ExitCode {
                      设备路径、UNC 与网络驱动器仍然一律拒绝。"
                 );
             }
+            if args.force {
+                eprintln!(
+                    "警告：--force 会覆盖已有报告文件；在共享/多用户目录中请谨慎使用，\
+                     写入前会重新校验但仍有极窄的竞态窗口。"
+                );
+            }
 
             // 第一阶段：规范化前拒绝设备路径与 UNC（避免触发网络访问）。
             if let Err(reason) = check_hard_raw_paths(&args) {
@@ -442,7 +448,7 @@ fn run_scan(
         OutputFormat::Html => {
             let output = output_target.ok_or("内部错误：HTML 输出缺少 --output")?;
             let rendered = render_html(&report);
-            write_report_atomic(output, &rendered, args.force)
+            write_report_atomic(output, &rendered, args.force, prepared)
                 .map_err(|error| format!("写入 HTML 报告失败：{error}"))?;
         }
     }
@@ -648,7 +654,19 @@ fn validate_output_path(
 }
 
 /// 原子写：同目录临时文件 + 原子替换；拒绝覆盖除非 `force`。
-fn write_report_atomic(path: &Path, content: &str, force: bool) -> Result<(), String> {
+///
+/// 写入前后都会重新执行输出路径校验，尽量缩小校验与替换之间的 TOCTOU 窗口；
+/// 但 Windows 没有“句柄相对 rename”，极小竞态仍无法彻底消除（README 已披露）。
+fn write_report_atomic(
+    path: &Path,
+    content: &str,
+    force: bool,
+    prepared: &PreparedScan,
+) -> Result<(), String> {
+    let revalidated = validate_output_path(path, prepared, force)?;
+    if !crate::safety::path::same_path(&revalidated, path) {
+        return Err("输出目标在写入前发生变化，已拒绝写入".to_string());
+    }
     let absolute =
         std::path::absolute(path).map_err(|error| format!("无法解析输出路径：{error}"))?;
     let parent = absolute
@@ -678,6 +696,13 @@ fn write_report_atomic(path: &Path, content: &str, force: bool) -> Result<(), St
     if absolute.exists() && !force {
         let _ = std::fs::remove_file(&temporary);
         return Err("输出文件已存在；如需覆盖请加 --force".to_string());
+    }
+
+    // 替换前再次校验：目标被换成扫描目标/重解析点时拒绝（窗口仍存在，但已收窄）。
+    let rechecked = validate_output_path(path, prepared, force)?;
+    if !crate::safety::path::same_path(&rechecked, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err("输出目标在写入前发生变化，已拒绝写入".to_string());
     }
 
     win::replace_file(&temporary, &absolute).map_err(|error| {

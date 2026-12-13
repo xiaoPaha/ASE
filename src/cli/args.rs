@@ -124,7 +124,7 @@ pub struct ScanArgs {
     #[arg(long = "output", value_name = "FILE")]
     pub output: Option<PathBuf>,
 
-    /// 允许覆盖已存在的输出文件（仅与 --output 一起使用）
+    /// 允许覆盖已存在的输出文件（仅与 --output 一起使用；共享/多用户目录慎用）
     #[arg(long = "force")]
     pub force: bool,
 }
