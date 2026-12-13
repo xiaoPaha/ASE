@@ -25,7 +25,7 @@ pub enum Command {
     Scan(ScanArgs),
 }
 
-/// 输出格式。`html` 属 P1，暂未提供。
+/// 输出格式。`html` 需配合 `--output`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum OutputFormat {
     /// 终端文本（默认）。
@@ -33,6 +33,8 @@ pub enum OutputFormat {
     Text,
     /// 机器可读 JSON。
     Json,
+    /// HTML 报告（需配合 --output）。
+    Html,
 }
 
 /// 失败阈值：达到或超过该级别时退出码为 1。
@@ -117,4 +119,12 @@ pub struct ScanArgs {
     /// 允许危险扫描根（盘符根、家目录、网络路径）；使用时会打印警告
     #[arg(long = "allow-broad-root")]
     pub allow_broad_root: bool,
+
+    /// HTML 报告输出文件（仅与 --format html 一起使用）
+    #[arg(long = "output", value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// 允许覆盖已存在的输出文件（仅与 --output 一起使用）
+    #[arg(long = "force")]
+    pub force: bool,
 }

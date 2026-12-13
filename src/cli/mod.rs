@@ -10,15 +10,18 @@ use crate::findings::{
     Finding, IncompleteReason, Report, ScanError, ScanErrorKind, ScanMode, ScanSummary, Severity,
     SkipReason, SkippedCount,
 };
-use crate::reporting::{render_json, render_text};
+use crate::reporting::{render_html, render_json, render_text};
 use crate::rules::{self, RULE_SET_VERSION};
-use crate::safety::escape_terminal;
+use crate::safety::{escape_terminal, guard, win};
 use crate::scanner::{
     read_text, scan_directory, scan_single_file, ExcludeSet, FileBody, ReadError, ScanConfig,
     ScanLimits, ScanOutcome,
 };
 use clap::Parser;
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// 解析命令行并执行，返回进程退出码。
@@ -75,8 +78,17 @@ pub fn execute(cli: Cli) -> ExitCode {
                 }
             };
 
+            // 输出参数校验（HTML 必须配合 --output；不在扫描根内写文件）。
+            let output_target = match validate_output_args(&args, &prepared) {
+                Ok(target) => target,
+                Err(reason) => {
+                    eprintln!("错误：{reason}");
+                    return ExitCode::Usage;
+                }
+            };
+
             match check_prepared_roots(&prepared, args.allow_broad_root) {
-                Ok(()) => match run_scan(&prepared, &args) {
+                Ok(()) => match run_scan(&prepared, &args, output_target.as_deref()) {
                     Ok(code) => code,
                     Err(reason) => {
                         eprintln!("错误：{reason}");
@@ -141,7 +153,7 @@ fn prepare_scan(args: &ScanArgs) -> Result<PreparedScan, AppError> {
     use crate::safety::guard::RootKind;
 
     if let Some(path) = &args.path {
-        let display = escape_terminal(&path.to_string_lossy());
+        let display = user_display(path);
         let resolved = resolve_input(path, &display, "路径")?;
         let metadata = std::fs::symlink_metadata(&resolved)
             .map_err(|_| AppError::Usage(format!("路径不存在或不可访问：{display}")))?;
@@ -184,7 +196,7 @@ fn prepare_scan(args: &ScanArgs) -> Result<PreparedScan, AppError> {
     // 先整体校验，全部合法才进入扫描（不做部分扫描）。
     let mut inputs = Vec::new();
     for file in &args.config {
-        let display = escape_terminal(&file.to_string_lossy());
+        let display = user_display(file);
         let resolved = resolve_input(file, &display, "配置文件")?;
         let metadata = std::fs::symlink_metadata(&resolved)
             .map_err(|_| AppError::Usage(format!("配置文件不存在或不可访问：{display}")))?;
@@ -245,7 +257,7 @@ fn check_prepared_roots(prepared: &PreparedScan, allow_broad_root: bool) -> Resu
 
         // 不用 canonicalize（它会跟随重解析点）：用句柄取最终路径，
         // 且打开时不跟随最终组件。
-        let display = input.path.to_string_lossy();
+        let display = user_display(&input.path);
         let final_path =
             final_path_or_unreadable(win::final_path_of_path_no_follow(&input.path), &display)?;
 
@@ -311,7 +323,11 @@ fn fail_on_threshold(fail_on: FailOn) -> Option<Severity> {
     }
 }
 
-fn run_scan(prepared: &PreparedScan, args: &ScanArgs) -> Result<ExitCode, String> {
+fn run_scan(
+    prepared: &PreparedScan,
+    args: &ScanArgs,
+    output_target: Option<&Path>,
+) -> Result<ExitCode, String> {
     let started = Instant::now();
     let config = build_config(args);
     let mut findings: Vec<Finding> = Vec::new();
@@ -326,9 +342,13 @@ fn run_scan(prepared: &PreparedScan, args: &ScanArgs) -> Result<ExitCode, String
     if prepared.mode == ScanMode::ConfigList {
         let mut displays = Vec::new();
         for input in &prepared.inputs {
-            displays.push(input.display.clone());
-            let outcome = scan_single_file(&input.path, &config)
+            displays.push(display_for_input(input));
+            let mut outcome = scan_single_file(&input.path, &config)
                 .map_err(|error| describe_start_error(&error))?;
+            let display = display_for_input(input);
+            for file in &mut outcome.files {
+                file.relative_path = display.clone();
+            }
             incomplete |= outcome.summary.incomplete;
             for reason in &outcome.summary.incomplete_reasons {
                 if !reasons.contains(reason) {
@@ -356,12 +376,18 @@ fn run_scan(prepared: &PreparedScan, args: &ScanArgs) -> Result<ExitCode, String
         };
     } else {
         let input = &prepared.inputs[0];
-        let outcome = if prepared.mode == ScanMode::Directory {
+        let mut outcome = if prepared.mode == ScanMode::Directory {
             scan_directory(&input.path, &config)
         } else {
             scan_single_file(&input.path, &config)
         }
         .map_err(|error| describe_start_error(&error))?;
+        if prepared.mode == ScanMode::File {
+            let display = display_for_input(input);
+            for file in &mut outcome.files {
+                file.relative_path = display.clone();
+            }
+        }
         root_display = outcome.summary.root_display.clone();
         incomplete = outcome.summary.incomplete;
         reasons = outcome.summary.incomplete_reasons.clone();
@@ -412,6 +438,12 @@ fn run_scan(prepared: &PreparedScan, args: &ScanArgs) -> Result<ExitCode, String
                 "{}",
                 render_text(&report, config.excludes.patterns(), started.elapsed())
             );
+        }
+        OutputFormat::Html => {
+            let output = output_target.ok_or("内部错误：HTML 输出缺少 --output")?;
+            let rendered = render_html(&report);
+            write_report_atomic(output, &rendered, args.force)
+                .map_err(|error| format!("写入 HTML 报告失败：{error}"))?;
         }
     }
 
@@ -506,6 +538,154 @@ fn describe_read_error(error: &ReadError) -> (ScanErrorKind, String) {
     }
 }
 
+/// 输出参数校验：HTML 必须配合 --output；输出文件不得在扫描根内或为重解析点。
+fn validate_output_args(
+    args: &ScanArgs,
+    prepared: &PreparedScan,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if args.force && args.output.is_none() {
+        return Err("--force 仅与 --output 一起使用".to_string());
+    }
+    match (args.format, args.output.as_deref()) {
+        (OutputFormat::Html, None) => Err("--format html 必须配合 --output <FILE>".to_string()),
+        (OutputFormat::Html, Some(path)) => {
+            validate_output_path(path, prepared, args.force).map(Some)
+        }
+        (_, Some(_)) => Err("--output 仅与 --format html 一起使用".to_string()),
+        (_, None) => Ok(None),
+    }
+}
+
+fn final_path_of(path: &Path) -> Result<std::path::PathBuf, String> {
+    match win::final_path_of_path_no_follow(path) {
+        Ok(Some(path)) => Ok(path),
+        Ok(None) => Err("当前平台不支持句柄级路径验证，拒绝写入".to_string()),
+        Err(error) => Err(format!("无法验证路径身份：{error}")),
+    }
+}
+
+fn display_for_input(input: &PreparedInput) -> String {
+    user_display(Path::new(&input.display))
+}
+
+/// 错误/显示用路径：绝对路径只显示末级名，相对路径保留用户形态；统一转义。
+fn user_display(path: &Path) -> String {
+    if path.is_absolute() {
+        path.file_name()
+            .map(|name| escape_terminal(&name.to_string_lossy()))
+            .unwrap_or_else(|| ".".to_string())
+    } else {
+        escape_terminal(&crate::safety::path::to_slash_path(path))
+    }
+}
+
+fn validate_output_path(
+    path: &Path,
+    prepared: &PreparedScan,
+    force: bool,
+) -> Result<std::path::PathBuf, String> {
+    let absolute =
+        std::path::absolute(path).map_err(|error| format!("无法解析输出路径：{error}"))?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| "输出路径缺少父目录".to_string())?;
+    let metadata =
+        std::fs::symlink_metadata(parent).map_err(|_| "输出目录不存在或不可访问".to_string())?;
+    if !metadata.is_dir() {
+        return Err("输出路径的父级不是目录".to_string());
+    }
+
+    // 逐组件解析祖先链：拒绝任何重解析点（junction/symlink），并展开 8.3 短名。
+    let resolved_parent = guard::resolve_root(parent).map_err(|error| match error {
+        guard::RootResolveError::Rejected(reason) => format!("输出路径被拒绝：{reason}"),
+        guard::RootResolveError::NotFound(_) => "输出目录不存在或不可访问".to_string(),
+        guard::RootResolveError::Unreadable(reason) => format!("输出目录不可访问：{reason}"),
+    })?;
+    if !crate::safety::path::same_path(&resolved_parent, parent) {
+        return Err("输出路径的祖先包含重解析点，拒绝写入".to_string());
+    }
+    let parent_final = final_path_of(&resolved_parent)?;
+    let name = absolute
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "输出文件名无效".to_string())?;
+    // 已存在的输出文件：用句柄最终路径展开 8.3 文件名别名，防止绕过“覆盖扫描目标”保护。
+    let final_output = match std::fs::symlink_metadata(&absolute) {
+        Ok(existing) => {
+            if crate::safety::path::is_reparse_point(&existing) {
+                return Err("输出文件是重解析点，拒绝写入".to_string());
+            }
+            if existing.is_dir() {
+                return Err("输出路径是一个目录，拒绝写入".to_string());
+            }
+            if !force {
+                return Err("输出文件已存在；如需覆盖请加 --force".to_string());
+            }
+            final_path_of(&absolute)?
+        }
+        Err(_) => parent_final.join(name),
+    };
+
+    match prepared.mode {
+        ScanMode::Directory => {
+            if let Some(input) = prepared.inputs.first() {
+                let root = final_path_of(&input.path)?;
+                if crate::safety::path::is_within(&root, &final_output) {
+                    return Err("不允许把报告写入扫描根内部".to_string());
+                }
+            }
+        }
+        _ => {
+            for input in &prepared.inputs {
+                let target = final_path_of(&input.path)?;
+                if crate::safety::path::same_path(&target, &final_output) {
+                    return Err("不允许覆盖扫描目标文件".to_string());
+                }
+            }
+        }
+    }
+    Ok(final_output)
+}
+
+/// 原子写：同目录临时文件 + 原子替换；拒绝覆盖除非 `force`。
+fn write_report_atomic(path: &Path, content: &str, force: bool) -> Result<(), String> {
+    let absolute =
+        std::path::absolute(path).map_err(|error| format!("无法解析输出路径：{error}"))?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| "输出路径缺少父目录".to_string())?;
+    let name = absolute
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "输出文件名无效".to_string())?;
+    let temporary = parent.join(format!(".{name}.agentguard-tmp-{}", std::process::id()));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| format!("无法创建临时文件：{error}"))?;
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("写入临时文件失败：{error}"));
+    }
+
+    if absolute.exists() && !force {
+        let _ = std::fs::remove_file(&temporary);
+        return Err("输出文件已存在；如需覆盖请加 --force".to_string());
+    }
+
+    win::replace_file(&temporary, &absolute).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("无法写入报告文件：{error}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +716,8 @@ mod tests {
         assert!(!args.no_default_excludes);
         assert!(args.exclude.is_empty());
         assert!(args.config.is_empty());
+        assert!(args.output.is_none());
+        assert!(!args.force);
     }
 
     #[test]
@@ -551,9 +733,16 @@ mod tests {
     }
 
     #[test]
-    fn html_format_is_not_supported_yet() {
-        let error = parse(&[".", "--format", "html"]).expect_err("html 属 P1");
-        assert_eq!(error.kind(), ErrorKind::InvalidValue);
+    fn html_format_parses_with_output() {
+        let args = scan_args(&[".", "--format", "html", "--output", "report.html"]);
+        assert_eq!(args.format, OutputFormat::Html);
+        assert_eq!(
+            args.output
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            Some("report.html".to_string())
+        );
+        assert!(!args.force);
     }
 
     #[test]

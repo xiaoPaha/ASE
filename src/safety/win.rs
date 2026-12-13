@@ -30,6 +30,16 @@ mod imp {
             cch_count2: i32,
             b_ignore_case: i32,
         ) -> i32;
+        fn GetShortPathNameW(
+            lpsz_long_path: *const u16,
+            lpsz_short_path: *mut u16,
+            cch_buffer: u32,
+        ) -> u32;
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
     }
 
     const DRIVE_REMOTE: u32 = 4;
@@ -118,6 +128,52 @@ mod imp {
         final_path(&handle)
     }
 
+    /// 取路径的 8.3 短名；卷未启用 8.3 时返回 `None`。
+    pub fn short_path_of_path(path: &Path) -> io::Result<Option<PathBuf>> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buffer = vec![0u16; 260];
+        loop {
+            // SAFETY: 输入以 NUL 结尾，缓冲区长度与指针一致。
+            let len = unsafe {
+                GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+            };
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let required = len as usize;
+            if required < buffer.len() {
+                buffer.truncate(required);
+                return Ok(Some(PathBuf::from(OsString::from_wide(&buffer))));
+            }
+            buffer.resize(required + 1, 0);
+        }
+    }
+
+    /// 原子替换文件（目标存在时）；失败返回错误。
+    pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let destination: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: 两个路径均以 NUL 结尾，指针在调用期间有效。
+        let result = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
     /// 通过句柄取得最终路径（Dos 卷路径形式，通常带 `\\?\` 前缀）。
     pub fn final_path(file: &std::fs::File) -> io::Result<Option<PathBuf>> {
         let handle = file.as_raw_handle();
@@ -188,9 +244,22 @@ mod imp {
     pub fn final_path_of_path_no_follow(_path: &Path) -> io::Result<Option<PathBuf>> {
         Ok(None)
     }
+
+    /// 非 Windows 平台没有 8.3 短名。
+    pub fn short_path_of_path(_path: &Path) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    /// 非 Windows 平台：先删除再重命名（非原子，仅测试用）。
+    pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+        if destination.exists() {
+            std::fs::remove_file(destination)?;
+        }
+        std::fs::rename(source, destination)
+    }
 }
 
 pub use imp::{
     compare_ordinal_ignore_case, final_path, final_path_of_path, final_path_of_path_no_follow,
-    is_remote_drive, ordinal_eq, ordinal_eq_checked,
+    is_remote_drive, ordinal_eq, ordinal_eq_checked, replace_file, short_path_of_path,
 };

@@ -1,37 +1,77 @@
 # AgentGuard
 
-本地优先、**只读**的 AI Agent / MCP 配置安全扫描器（Rust）。
+本地优先、**只读**的 AI Agent / MCP 配置安全扫描器（Rust + Windows 桌面控制台）。
 
-对目录、单个配置文件或显式指定的配置文件做静态扫描，输出终端文本或 JSON。
+对目录、单个配置文件或显式指定的配置文件做静态扫描，输出终端文本、JSON 或 HTML 报告。
 程序不会执行被扫描项目中的任何内容，也不联网上传数据。
 
-> 当前为 MVP 子集：规则基于形态匹配，尚未经过独立安全复核。
+> 当前为 **MVP 子集 + P1 扩展**：规则基于形态匹配，已由独立上下文的 AI 安全复核
+> （结论 PASS WITH LIMITATIONS），**尚未完成人类独立安全审查**。
 > 扫描结果只能作为排查线索，**不应作为唯一安全依据**。
 
 ## 功能
 
 - 三种输入模式：目录、单文件、多个 `--config`
-- 安全边界：拒绝盘符根 / 家目录 / UNC / 网络驱动器；跳过重解析点与云占位文件；资源上限（大小、数量、深度、超时）
-- 检测规则：
-  - `AG001` API Key 形态（high）
-  - `AG002` 私钥块标记（critical）
-  - `AG003` `.env` 凭证赋值（medium）
-  - `AG020` MCP command 为 shell（high）
-  - `AG021` MCP env 中出现凭证形态（high）
-  - `AG022` MCP command 为绝对路径（medium）
-  - `AG023` 通过 npx/uvx 等包管理器拉起（info）
-  - `AG040/041/042` 文件访问范围：卷根 / 家目录 / 通配符
-  - `AG060/061/062` 危险命令：递归删除 / 管道执行 / 编码命令
-- 输出：终端 text；`--format json`（`agentguard.report/v1`）
-- 凭证脱敏：长度 <12 → `***`；≥12 → 前 4 + `…` + 后 4；任何输出都不含原文
+- 安全边界：拒绝盘符根 / 家目录 / UNC / 网络驱动器；跳过重解析点与云占位文件；
+  资源上限（大小、数量、深度、超时）
+- 结构化解析：JSON / TOML / YAML；解析失败时退化为纯文本扫描
+- 输出：终端 text、JSON（`agentguard.report/v1`）、HTML（需 `--output`）
+- 凭证脱敏：证据只保留字段名 + 掩码 + 长度，不输出凭证原文
+- Windows 桌面控制台：一键扫描、一键安装环境
+
+## 检测规则
+
+| 规则 | 检测 | 严重度 |
+|---|---|---|
+| `AG001` | 常见 API Key 形态（`sk-`、`AKIA`、`ghp_`、`xoxb-`、`AIza` 等） | high |
+| `AG002` | PEM 私钥块标记 | critical |
+| `AG003` | `.env` 凭证赋值 | medium |
+| `AG004` | 结构化配置/`.env` 中的高熵字符串（P1，可能误报哈希/随机 ID） | low |
+| `AG005` | Base64 编码后出现凭证/私钥形态（P1） | medium |
+| `AG006` | 字符串数组拼接后才出现的凭证（P1） | low |
+| `AG020` | MCP `command` 为 shell 解释器 | high |
+| `AG021` | MCP `env` 中出现凭证形态 | high |
+| `AG022` | MCP `command` 为绝对路径 | medium |
+| `AG023` | 通过 npx / uvx / pnpm / bunx / dlx 等拉起服务器 | info |
+| `AG040/041/042` | 文件访问范围：卷根 / 家目录 / 通配符 | high / medium / medium |
+| `AG060` | 递归强制删除（`rm -rf`、`del /s /q`、`Remove-Item -Recurse -Force`） | high |
+| `AG061` | 下载内容并通过 shell 执行（pipe-to-shell） | high |
+| `AG062` | 编码命令或超长 Base64 参数 | medium |
+
+规则只做静态形态匹配；`high` 表示潜在影响，不代表已确认恶意。
+
+### 检出高风险命令时会发生什么
+
+- **只报告，不执行、不拦截、不修改**被扫描的配置；
+- 默认 `--fail-on high`，命中 high 时退出码为 `1`；仅 medium/low 时默认为 `0`；
+- 每条发现包含规则、严重度、置信度、文件、脱敏证据和建议；
+- 原始 `command` / `args` 不会打印到输出中，避免参数里夹带的 token 泄露。
+
+## 桌面控制台
+
+双击项目根目录的 **`AgentGuard-GUI.cmd`** 打开 WPF 控制台（使用 Windows 自带 PowerShell）：
+
+- **一键扫描（打开 PowerShell）**：选择文件夹 → 在新 PowerShell 窗口运行扫描，结果显示并保留；
+- **一键安装环境（自动配置）**：确认后在新 PowerShell 窗口检查/安装 Rust 与 MSVC Build Tools，
+  最后执行 `cargo build --release`。
+
+> 安装按钮会修改本机开发环境，且需要联网；`rustup-init` 下载后会校验 Authenticode 签名。
+> 如果只想手动安装，见 <https://rustup.rs/> 与
+> <https://visualstudio.microsoft.com/visual-cpp-build-tools/>（勾选“使用 C++ 的桌面开发”）。
+
+GUI 自测（不显示窗口）：
+
+```powershell
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File gui\AgentGuard-GUI.ps1 -SelfTest
+```
 
 ## 构建
 
-要求：Rust 1.100+（edition 2021），依赖 `clap` / `serde` / `serde_json`。
+要求：Windows、Rust 1.100+（edition 2021）；依赖 `clap`、`serde`、`serde_json`、`toml`、`serde_yaml`。
 
 ```powershell
 cargo build --release
-# 或完全离线（依赖已缓存时）
+# 依赖已缓存时可离线构建
 cargo build --release --offline
 ```
 
@@ -43,8 +83,14 @@ cargo build --release --offline
 # 扫描目录（默认 text）
 .\target\release\agentguard.exe scan "D:\your-project"
 
-# JSON 输出（stdout 只有一个 JSON 文档）
+# JSON（stdout 只有一个 JSON 文档）
 .\target\release\agentguard.exe scan "D:\your-project" --format json
+
+# HTML 报告（必须配合 --output；默认拒绝覆盖）
+.\target\release\agentguard.exe scan "D:\your-project" --format html --output report.html
+
+# 覆盖已存在报告
+.\target\release\agentguard.exe scan "D:\your-project" --format html --output report.html --force
 
 # 达 medium 即返回退出码 1
 .\target\release\agentguard.exe scan "D:\your-project" --fail-on medium
@@ -57,7 +103,9 @@ cargo build --release --offline
 
 | 参数 | 说明 |
 |---|---|
-| `--format text\|json` | 输出格式（默认 text） |
+| `--format text\|json\|html` | 输出格式（默认 text；html 需 `--output`） |
+| `--output <FILE>` | HTML 输出文件；拒绝写入扫描根内部/扫描目标 |
+| `--force` | 允许覆盖已存在的 `--output` 文件 |
 | `--config <FILE>` | 可重复；与 PATH 互斥 |
 | `--exclude <GLOB>` | 追加排除规则 |
 | `--no-default-excludes` | 关闭默认排除列表 |
@@ -87,17 +135,18 @@ cargo build --release --offline
 - 不输出完整凭证；不提供展示原文的开关
 - 任何安全校验失败均 fail-closed
 
-## 已知限制（MVP）
+## 已知限制
 
-- 形态匹配无法确认凭证真实有效，无法保证零误报
-- 不做高熵检测；不检测编码/加密/拼接后的凭证
-- JSON 文件中非 `mcpServers.env` 的键值不会触发 AG001
-- TOML/YAML 未结构化解析，按纯文本扫描
+- 形态匹配无法确认凭证真实有效，无法保证零误报/漏报
+- AG004 高熵会命中哈希、随机 ID；AG005 只支持标准 Base64；AG006 只覆盖字符串数组
+- 结构化配置嵌套超过 32 层时会记录 `parse_error` 并退化为文本扫描；
+  顶层 `mcpServers` 仍做浅层扫描，但更深的 MCP/路径声明不会产出结构规则结果
 - 只识别 `mcpServers` 一种配置结构；不判断第三方 Server 是否恶意
 - 不验证命令/路径是否真实存在，不展开通配符
-- 尚未经过独立安全复核
+- 输出写入存在极窄的 TOCTOU 窗口；NTFS ADS/硬链接别名未系统测试
+- 尚未完成人类独立安全审查；规则与盲区可能随版本变化
 
 ## 仓库说明
 
-本仓库只包含程序源码（`src/`、`Cargo.toml`、`Cargo.lock`）。
-测试、规格、内部报告等未包含。
+本仓库只包含程序源码与桌面控制台（`src/`、`gui/`、`Cargo.toml`、`Cargo.lock`、启动脚本、README）。
+测试、规格与内部报告未包含。源码内嵌的单元测试使用**合成**凭证样本，不是真实密钥。
