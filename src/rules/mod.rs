@@ -364,12 +364,14 @@ fn scan_string_value(
     if text.len() < 8 || is_mcp_env_path(path) || is_documentation_key(path) {
         return;
     }
-    if looks_like_placeholder(text) || looks_like_documentation_context(text) {
-        return;
-    }
     let field = path.join(".");
 
     if let Some((label, raw)) = detect_token(text) {
+        // 只对“整个 token 本身是占位符”跳过；不要在检测前按子串过滤，
+        // 否则 latest/contest 等合法值里的 test/sample 会造成漏报。
+        if looks_like_placeholder(&raw) {
+            return;
+        }
         findings.push(make_finding(
             "AG001",
             Category::Secrets,
@@ -384,6 +386,10 @@ fn scan_string_value(
             parser,
             Some(&raw),
         ));
+        return;
+    }
+
+    if looks_like_placeholder(text) {
         return;
     }
 
@@ -617,23 +623,49 @@ fn mask(value: &str) -> String {
     }
 }
 
+/// 整个值是否像占位符（不做任意子串匹配，避免 test/sample 出现在真实值中导致漏报）。
 fn looks_like_placeholder(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    [
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const EXACT: &[&str] = &[
         "example",
-        "placeholder",
-        "your_",
-        "your-",
-        "xxxx",
-        "changeme",
-        "dummy",
         "sample",
+        "dummy",
         "fake",
         "test",
+        "testing",
+        "placeholder",
+        "changeme",
+        "change_me",
         "redacted",
-    ]
-    .iter()
-    .any(|word| lower.contains(word))
+        "xxxx",
+        "your_api_key",
+        "your_token",
+        "your_key",
+        "password",
+        "secret",
+        "none",
+        "null",
+        "undefined",
+        "todo",
+    ];
+    if EXACT.contains(&lower.as_str()) {
+        return true;
+    }
+    if lower.starts_with("your_")
+        || lower.starts_with("your-")
+        || lower.starts_with("xxxx")
+        || lower.starts_with("sk-example")
+        || lower.starts_with("sk-xxxx")
+        || lower.starts_with("changeme")
+        || (lower.starts_with('<') && lower.ends_with('>'))
+    {
+        return true;
+    }
+    let compact: Vec<char> = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.len() >= 6 && compact.iter().all(|ch| *ch == compact[0])
 }
 
 /// 文档/教程语境：这类行里的 token 通常是示例或负样本。
@@ -653,6 +685,16 @@ fn looks_like_documentation_context(line: &str) -> bool {
     ]
     .iter()
     .any(|word| lower.contains(word) || line.contains(word))
+}
+
+/// 文档类扩展名：只有这些文件才按“文档语境”抑制 token。
+fn is_documentation_path(path: &str) -> bool {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "md" | "markdown" | "rst" | "adoc")
 }
 
 /// 形如 `AKIA0000000000000000` 的占位值（尾部同一字符/全零）。
@@ -702,13 +744,16 @@ fn detect_token(line: &str) -> Option<(&'static str, String)> {
 fn scan_api_keys(relative_path: &str, text: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        // 文档/教程里的示例值不当作凭证（减少规则说明文字造成的误报）。
-        if looks_like_documentation_context(line) {
+        // 仅对文档文件按“语境”抑制；配置文件里的 test/sample 子串不能当占位符。
+        if is_documentation_path(relative_path) && looks_like_documentation_context(line) {
             continue;
         }
         let Some((label, raw)) = detect_token(line) else {
             continue;
         };
+        if looks_like_placeholder(&raw) {
+            continue;
+        }
         findings.push(make_finding(
             "AG001",
             Category::Secrets,
@@ -1117,14 +1162,17 @@ fn scan_mcp_env(
             continue;
         };
         let value = value.trim();
-        if value.is_empty() || looks_like_placeholder(value) || looks_like_variable_reference(value)
-        {
+        if value.is_empty() || looks_like_variable_reference(value) {
             continue;
         }
 
         if let Some((label, raw)) = detect_token(value)
             .or_else(|| is_private_key_text(value).then(|| ("private-key", value.to_string())))
         {
+            // 只跳过“整个 token 本身是占位符”的值，不能按任意子串跳过。
+            if looks_like_placeholder(&raw) {
+                continue;
+            }
             findings.push(make_finding(
                 "AG021",
                 Category::Mcp,
@@ -1144,7 +1192,7 @@ fn scan_mcp_env(
             continue;
         }
 
-        if sensitive_key(key) && value.len() >= 8 {
+        if sensitive_key(key) && value.len() >= 8 && !looks_like_placeholder(value) {
             findings.push(make_finding(
                 "AG021",
                 Category::Mcp,
@@ -1162,6 +1210,10 @@ fn scan_mcp_env(
                 parser,
                 Some(&format!("{server}|{key}|{value}")),
             ));
+            continue;
+        }
+
+        if looks_like_placeholder(value) {
             continue;
         }
 
@@ -1769,6 +1821,59 @@ mod tests {
                 .iter()
                 .any(|finding| finding.rule_id == "AG005"),
             "命令行内的 Base64 子串也应命中: {:?}",
+            analysis.findings
+        );
+    }
+
+    #[test]
+    fn placeholder_substrings_do_not_suppress_structured_tokens() {
+        let cases = [
+            ("clean", "sk-abcdefghijklmnopqrstuvwx1234"),
+            ("wtest", "sk-testdefghijklmnopqrstuvwx1234"),
+            ("wSample", "sk-abcdefSampleghijklmnopqrstuvwx"),
+            ("wFake", "sk-abcdefFakeghijklmnopqrstuvwx12"),
+        ];
+        for (field, token) in cases {
+            let text = format!(r#"{{"{field}":"{token}"}}"#);
+            let analysis = analyze("config.json", &text);
+            assert!(
+                analysis
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "AG001"),
+                "字段 {field} 的 token 不应因占位子串漏报: {:?}",
+                analysis.findings
+            );
+        }
+    }
+
+    #[test]
+    fn placeholder_substrings_do_not_suppress_mcp_env_tokens() {
+        let text = r#"{"mcpServers":{"s":{"command":"server","env":{"API_KEY_CLEAN":"aB3xK9Qm2Lp7Rt5Vw8Yz1Nc4Hf6Jd0Gs","API_KEY_TEST":"sk-testdefghijklmnopqrstuvwx1234","PASSWORD_SAMPLE":"sk-abcdefSampleghijklmnopqrstuvwx"}}}}"#;
+        let analysis = analyze("mcp.json", text);
+        let count = analysis
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "AG021")
+            .count();
+        assert_eq!(count, 3, "三个 env 凭证都应命中: {:?}", analysis.findings);
+    }
+
+    #[test]
+    fn placeholder_substrings_do_not_suppress_env_file_tokens() {
+        let analysis = analyze(".env", "TOKEN=sk-abcdefSampleghijklmnopqrstuvwx\n");
+        assert!(analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "AG001"));
+    }
+
+    #[test]
+    fn whole_value_placeholders_are_still_ignored() {
+        let analysis = analyze(".env", "API_KEY=changeme\n");
+        assert!(
+            analysis.findings.is_empty(),
+            "整值占位符不应报告: {:?}",
             analysis.findings
         );
     }
